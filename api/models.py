@@ -72,6 +72,7 @@ class Video:
     width: Optional[int] = None
     height: Optional[int] = None
     duration: Optional[int] = None
+    caption: Optional[str] = None
 
     def __enter__(self):
         return self
@@ -83,6 +84,7 @@ class Video:
 @dataclasses.dataclass
 class VideoCollection:
     videos: list[Video]
+    caption: Optional[str] = None
 
     def __enter__(self):
         for video in self.videos:

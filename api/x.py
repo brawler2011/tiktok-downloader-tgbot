@@ -8,7 +8,8 @@ import requests
 from api.errors import FileTooLargeError
 from api.http_client import DEFAULT_HEADERS, REQUEST_TIMEOUT, save_media_to_tmp
 from api.models import Image, TempFile, Video, VideoCollection
-from api.x_card import render_x_post_card
+from api.translator import ensure_ru_or_en_caption
+from api.x_card import extract_tweet_text, render_x_post_card
 from api.yt_dlp_client import download_video
 
 X_STATUS_ID_RE = re.compile(r"(?:x|twitter)\.com/(?:[^/\s]+/)+status/(\d+)")
@@ -155,29 +156,36 @@ class XApiClient:
         videos = media.get("videos") if isinstance(media.get("videos"), list) else []
 
         if videos:
-            return self._get_videos(post_url, videos, max_video_size)
+            return self._get_videos(post_url, tweet, videos, max_video_size)
 
         return self._render_post_image(post_url, tweet)
 
     def _get_videos(
         self,
         post_url: str,
+        tweet: dict[str, Any],
         videos: list[dict[str, Any]],
         max_video_size: Optional[int],
     ) -> Video | VideoCollection:
+        raw_caption = extract_tweet_text(tweet)
+        caption = ensure_ru_or_en_caption(raw_caption, source_lang=tweet.get("lang"))
+
         if len(videos) == 1:
             try:
-                return _download_single_fx_video(videos[0], max_video_size=max_video_size)
+                video = _download_single_fx_video(videos[0], max_video_size=max_video_size)
             except FileTooLargeError:
                 raise
             except Exception:
-                return download_video(post_url, max_video_size=max_video_size)
+                video = download_video(post_url, max_video_size=max_video_size)
+
+            video.caption = caption
+            return video
 
         downloaded: list[Video] = []
         try:
             for video_info in videos[:10]:
                 downloaded.append(_download_single_fx_video(video_info, max_video_size=max_video_size))
-            return VideoCollection(downloaded)
+            return VideoCollection(downloaded, caption=caption)
         except Exception:
             for item in downloaded:
                 item.__exit__(None, None, None)

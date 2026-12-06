@@ -2,6 +2,7 @@ import asyncio
 import html
 import random
 import re
+from typing import Optional
 
 import telegram
 from telegram import BotCommand, InputMediaPhoto, InputMediaVideo, Update
@@ -27,6 +28,7 @@ x_api_client = XApiClient()
 
 TELEGRAM_MAX_IMG_SIZE = 10 * 1024 * 1024
 TELEGRAM_MAX_VIDEO_SIZE = 50 * 1024 * 1024
+TELEGRAM_MAX_CAPTION_LENGTH = 1024
 
 TIKTOK_LINK_RE = re.compile(r"https?://(www\.)?(tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com)/.+")
 YOUTUBE_SHORTS_LINK_RE = re.compile(r"https?://(www\.)?youtube\.com/shorts/.+|https?://youtu\.be/.+")
@@ -50,11 +52,49 @@ def is_x_link(text: str) -> bool:
     return bool(X_LINK_RE.match(text))
 
 
-def build_caption(user: telegram.User, url: str) -> str:
-    user_name = html.escape(user.username or user.first_name)
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _truncate_utf16(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if _utf16_len(text) <= max_len:
+        return text
+    if max_len == 1:
+        return "…"
+
+    target = max_len - 1
+    current_len = 0
+    chars: list[str] = []
+    for ch in text:
+        ch_len = _utf16_len(ch)
+        if current_len + ch_len > target:
+            break
+        chars.append(ch)
+        current_len += ch_len
+    return "".join(chars).rstrip() + "…"
+
+
+def build_caption(user: telegram.User, url: str, text: Optional[str] = None) -> str:
+    raw_user_name = user.username or user.first_name
+    user_name = html.escape(raw_user_name)
     user_link = f'<a href="tg://user?id={user.id}">{user_name}</a>'
     original_link = f'<a href="{html.escape(url, quote=True)}">оригинал</a>'
-    return f"От {user_link} - {original_link}"
+    footer = f"От {user_link} - {original_link}"
+
+    cleaned_text = text.strip() if text else ""
+    if not cleaned_text:
+        return footer
+
+    separator = "\n\n"
+    footer_plain_len = _utf16_len(f"От {raw_user_name} - оригинал")
+    max_text_len = TELEGRAM_MAX_CAPTION_LENGTH - footer_plain_len - _utf16_len(separator)
+    truncated_text = _truncate_utf16(cleaned_text, max_text_len)
+    if not truncated_text:
+        return footer
+
+    return f"<blockquote>{html.escape(truncated_text)}</blockquote>{separator}{footer}"
 
 
 async def send_too_large_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, url: str) -> None:
@@ -173,7 +213,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 if not media_group:
                     raise Exception("No videos to send")
 
-                media_group[0].caption = caption
+                media_group[0].caption = build_caption(message.from_user, url, video_collection.caption)
                 media_group[0].parse_mode = telegram.constants.ParseMode.HTML
                 await context.bot.send_media_group(chat_id=chat_id, media=media_group)
                 logger.info("Videos sent successfully as media group")
@@ -195,7 +235,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     chat_id=chat_id,
                     video=video_data,
                     supports_streaming=True,
-                    caption=caption,
+                    caption=build_caption(message.from_user, url, video.caption),
                     parse_mode=telegram.constants.ParseMode.HTML,
                     width=video.width,
                     height=video.height,

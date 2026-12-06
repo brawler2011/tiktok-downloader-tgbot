@@ -204,11 +204,23 @@ def _highlight_plain_text(text: str) -> str:
     return "".join(parts)
 
 
-def _render_rich_text_html(tweet: dict[str, Any], strip_reply_prefix: bool = True) -> str:
+def _extract_reply_handle(tweet: dict[str, Any]) -> Optional[str]:
+    replying_to = tweet.get("replying_to")
+    if isinstance(replying_to, str) and replying_to.strip():
+        return replying_to.strip().lstrip("@")
+    if isinstance(replying_to, dict) and isinstance(replying_to.get("screen_name"), str):
+        handle = replying_to["screen_name"].strip().lstrip("@")
+        return handle or None
+    return None
+
+
+def _iter_rich_text_segments(
+    tweet: dict[str, Any],
+    strip_reply_prefix: bool = True,
+) -> Optional[list[tuple[str, str, Optional[dict[str, Any]]]]]:
     raw_info = tweet.get("raw_text")
     if not isinstance(raw_info, dict) or not isinstance(raw_info.get("text"), str):
-        fallback = (tweet.get("text") or "").strip()
-        return _highlight_plain_text(fallback) if fallback else ""
+        return None
 
     raw_text = raw_info["text"]
     utf16_bytes = raw_text.encode("utf-16-le")
@@ -253,7 +265,7 @@ def _render_rich_text_html(tweet: dict[str, Any], strip_reply_prefix: bool = Tru
 
     valid_facets.sort(key=lambda item: (item[0], item[1]))
 
-    parts: list[str] = []
+    segments: list[tuple[str, str, Optional[dict[str, Any]]]] = []
     cursor = range_start
 
     for f_start, f_end, facet in valid_facets:
@@ -261,7 +273,7 @@ def _render_rich_text_html(tweet: dict[str, Any], strip_reply_prefix: bool = Tru
             continue
 
         if f_start > cursor:
-            parts.append(html.escape(_utf16_slice(utf16_bytes, cursor, f_start)))
+            segments.append(("text", _utf16_slice(utf16_bytes, cursor, f_start), None))
 
         facet_type = facet.get("type", "")
         slice_text = _utf16_slice(utf16_bytes, f_start, f_end)
@@ -276,21 +288,56 @@ def _render_rich_text_html(tweet: dict[str, Any], strip_reply_prefix: bool = Tru
                 and (f"/status/{quote_id}" in replacement)
             )
             if not is_trailing_quote:
-                display = facet.get("display") or replacement or slice_text
-                parts.append(f'<span class="x-link">{html.escape(display)}</span>')
-        elif facet_type in ("mention", "hashtag", "cashtag", "symbol"):
-            parts.append(f'<span class="x-link">{html.escape(slice_text)}</span>')
-        elif facet_type == "bold":
-            parts.append(f"<strong>{html.escape(slice_text)}</strong>")
-        elif facet_type == "italic":
-            parts.append(f"<em>{html.escape(slice_text)}</em>")
+                segments.append(("url", slice_text, facet))
         else:
-            parts.append(html.escape(slice_text))
+            segments.append((facet_type, slice_text, facet))
 
         cursor = f_end
 
     if cursor < range_end:
-        parts.append(html.escape(_utf16_slice(utf16_bytes, cursor, range_end)))
+        segments.append(("text", _utf16_slice(utf16_bytes, cursor, range_end), None))
+
+    return segments
+
+
+def extract_tweet_text(tweet: dict[str, Any]) -> Optional[str]:
+    """Extract clean plain text from a tweet payload, stripping trailing media/quote URLs."""
+    segments = _iter_rich_text_segments(tweet, strip_reply_prefix=bool(_extract_reply_handle(tweet)))
+    if segments is None:
+        fallback = (tweet.get("text") or "").strip()
+        return fallback or None
+
+    parts: list[str] = []
+    for kind, slice_text, facet in segments:
+        if kind == "url" and facet is not None:
+            parts.append(facet.get("replacement") or facet.get("display") or slice_text)
+        else:
+            parts.append(slice_text)
+
+    result = "".join(parts).strip()
+    return result or None
+
+
+def _render_rich_text_html(tweet: dict[str, Any], strip_reply_prefix: bool = True) -> str:
+    segments = _iter_rich_text_segments(tweet, strip_reply_prefix=strip_reply_prefix)
+    if segments is None:
+        fallback = (tweet.get("text") or "").strip()
+        return _highlight_plain_text(fallback) if fallback else ""
+
+    parts: list[str] = []
+    for kind, slice_text, facet in segments:
+        if kind == "url" and facet is not None:
+            replacement = facet.get("replacement") or ""
+            display = facet.get("display") or replacement or slice_text
+            parts.append(f'<span class="x-link">{html.escape(display)}</span>')
+        elif kind in ("mention", "hashtag", "cashtag", "symbol"):
+            parts.append(f'<span class="x-link">{html.escape(slice_text)}</span>')
+        elif kind == "bold":
+            parts.append(f"<strong>{html.escape(slice_text)}</strong>")
+        elif kind == "italic":
+            parts.append(f"<em>{html.escape(slice_text)}</em>")
+        else:
+            parts.append(html.escape(slice_text))
 
     return "".join(parts).strip()
 
@@ -508,12 +555,7 @@ def _build_post_html(tweet: dict[str, Any]) -> str:
         )
 
     reply_html = ""
-    replying_to = tweet.get("replying_to")
-    reply_handle: Optional[str] = None
-    if isinstance(replying_to, str) and replying_to.strip():
-        reply_handle = replying_to.strip().lstrip("@")
-    elif isinstance(replying_to, dict) and isinstance(replying_to.get("screen_name"), str):
-        reply_handle = replying_to["screen_name"].strip().lstrip("@")
+    reply_handle = _extract_reply_handle(tweet)
     if reply_handle:
         reply_html = (
             '<div class="replying-to">'
