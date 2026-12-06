@@ -80,4 +80,15 @@ class Video:
         _cleanup_temp_file(self.temp)
 
 
+@dataclasses.dataclass
+class VideoCollection:
+    videos: list[Video]
 
+    def __enter__(self):
+        for video in self.videos:
+            video.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        for video in self.videos:
+            video.__exit__(exc_type, exc_val, exc_tb)

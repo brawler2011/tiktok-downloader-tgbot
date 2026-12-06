@@ -1,17 +1,29 @@
+import asyncio
 import html
 import random
 import re
 
 import telegram
-from telegram import BotCommand, InputMediaPhoto, Update
+from telegram import BotCommand, InputMediaPhoto, InputMediaVideo, Update
 from telegram.ext import Application, ContextTypes
 
-from api import Collection, FileTooLargeError, InstagramApiClient, TikTokApiClient, Video, YouTubeApiClient
+from api import (
+    Collection,
+    FileTooLargeError,
+    Image,
+    InstagramApiClient,
+    TikTokApiClient,
+    Video,
+    VideoCollection,
+    XApiClient,
+    YouTubeApiClient,
+)
 from logger import logger
 
 tiktok_api_client = TikTokApiClient()
 youtube_api_client = YouTubeApiClient()
 instagram_api_client = InstagramApiClient()
+x_api_client = XApiClient()
 
 TELEGRAM_MAX_IMG_SIZE = 10 * 1024 * 1024
 TELEGRAM_MAX_VIDEO_SIZE = 50 * 1024 * 1024
@@ -19,6 +31,7 @@ TELEGRAM_MAX_VIDEO_SIZE = 50 * 1024 * 1024
 TIKTOK_LINK_RE = re.compile(r"https?://(www\.)?(tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com)/.+")
 YOUTUBE_SHORTS_LINK_RE = re.compile(r"https?://(www\.)?youtube\.com/shorts/.+|https?://youtu\.be/.+")
 INSTAGRAM_REELS_LINK_RE = re.compile(r"https?://(www\.)?instagram\.com/(reels?|p)/.+")
+X_LINK_RE = re.compile(r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/(?:[^/\s]+/)+status/\d+(?:[/?#]\S*)?$")
 
 
 def is_tiktok_link(text: str) -> bool:
@@ -31,6 +44,10 @@ def is_youtube_shorts_link(text: str) -> bool:
 
 def is_instagram_reels_link(text: str) -> bool:
     return bool(INSTAGRAM_REELS_LINK_RE.match(text))
+
+
+def is_x_link(text: str) -> bool:
+    return bool(X_LINK_RE.match(text))
 
 
 def build_caption(user: telegram.User, url: str) -> str:
@@ -58,6 +75,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         is_tiktok_link(url)
         or is_youtube_shorts_link(url)
         or is_instagram_reels_link(url)
+        or is_x_link(url)
     ):
         return
 
@@ -71,11 +89,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     try:
         if is_tiktok_link(url):
-            content = tiktok_api_client.get_content(url, TELEGRAM_MAX_VIDEO_SIZE)
+            content = await asyncio.to_thread(tiktok_api_client.get_content, url, TELEGRAM_MAX_VIDEO_SIZE)
         elif is_youtube_shorts_link(url):
-            content = youtube_api_client.get_content(url, TELEGRAM_MAX_VIDEO_SIZE)
+            content = await asyncio.to_thread(youtube_api_client.get_content, url, TELEGRAM_MAX_VIDEO_SIZE)
         elif is_instagram_reels_link(url):
-            content = instagram_api_client.get_content(url, TELEGRAM_MAX_VIDEO_SIZE)
+            content = await asyncio.to_thread(instagram_api_client.get_content, url, TELEGRAM_MAX_VIDEO_SIZE)
+        elif is_x_link(url):
+            content = await asyncio.to_thread(x_api_client.get_content, url, TELEGRAM_MAX_VIDEO_SIZE)
         else:
             return
 
@@ -110,6 +130,53 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     )
                     logger.info("Audio sent successfully")
 
+            return
+
+        if isinstance(content, Image):
+            with content as image:
+                if not image.temp:
+                    raise Exception("No image to send")
+
+                if image.temp.size > TELEGRAM_MAX_IMG_SIZE:
+                    raise FileTooLargeError(image.temp.size, TELEGRAM_MAX_IMG_SIZE)
+
+                with open(image.temp.path, "rb") as image_file:
+                    image_data = image_file.read()
+
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=image_data,
+                    caption=caption,
+                    parse_mode=telegram.constants.ParseMode.HTML,
+                )
+                logger.info("Image sent successfully")
+            return
+
+        if isinstance(content, VideoCollection):
+            with content as video_collection:
+                media_group = []
+                for video in video_collection.videos[:10]:
+                    if not video.temp or video.temp.size > TELEGRAM_MAX_VIDEO_SIZE:
+                        continue
+
+                    with open(video.temp.path, "rb") as video_file:
+                        media_group.append(
+                            InputMediaVideo(
+                                media=video_file.read(),
+                                supports_streaming=True,
+                                width=video.width,
+                                height=video.height,
+                                duration=video.duration,
+                            )
+                        )
+
+                if not media_group:
+                    raise Exception("No videos to send")
+
+                media_group[0].caption = caption
+                media_group[0].parse_mode = telegram.constants.ParseMode.HTML
+                await context.bot.send_media_group(chat_id=chat_id, media=media_group)
+                logger.info("Videos sent successfully as media group")
             return
 
         if isinstance(content, Video):
@@ -204,7 +271,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "💬 <code>/help</code>\n"
         "Показать это сообщение\n\n"
         "📹 <b>Автоматическая обработка:</b>\n"
-        "Отправь ссылку на TikTok, YouTube Shorts или Instagram Reels"
+        "Отправь ссылку на TikTok, YouTube Shorts, Instagram Reels или X (Twitter)"
     )
 
     await context.bot.send_message(

@@ -28,17 +28,28 @@ FROM python:3.11-slim AS runner
 # Prevent Python from writing .pyc files and enable buffering
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PATH="/opt/venv/bin:$PATH"
+    PATH="/opt/venv/bin:$PATH" \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 
-# Install ffmpeg with minimal dependencies and clean apt cache immediately
+# Install ffmpeg and fonts for X post cards
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg && \
+    apt-get install -y --no-install-recommends \
+        ffmpeg \
+        fonts-noto-core \
+        fonts-noto-color-emoji \
+        fonts-roboto && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 # Copy the pre-built virtual environment from builder
 COPY --from=builder /opt/venv /opt/venv
+
+# Install Playwright Chromium and its OS dependencies into PLAYWRIGHT_BROWSERS_PATH
+RUN apt-get update && \
+    playwright install --with-deps chromium && \
+    chmod -R a+rX /opt/ms-playwright && \
+    rm -rf /var/lib/apt/lists/*
 
 # Copy application source code
 COPY api/ ./api/
